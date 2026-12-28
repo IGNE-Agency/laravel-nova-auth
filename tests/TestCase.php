@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Igne\NovaAuth\Tests;
 
 use Igne\Auth\AuthenticationServiceProvider;
+use Igne\Auth\Contexts\Contexts;
+use Igne\Auth\TwoFactor\DeviceTrust;
 use Igne\NovaAuth\IgneNovaAuthServiceProvider;
 use Igne\NovaAuth\Tests\Fixtures\Nova\NovaServiceProvider;
 use Igne\NovaAuth\Tests\Fixtures\User;
@@ -12,9 +14,12 @@ use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Http\Kernel as HttpKernel;
+use Illuminate\Http\Request;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Support\Str;
 use Inertia\ServiceProvider as InertiaServiceProvider;
 use Laravel\Fortify\Features;
+use Laravel\Fortify\Fortify;
 use Laravel\Fortify\FortifyServiceProvider;
 use Laravel\Nova\Nova;
 use Laravel\Nova\NovaCoreServiceProvider;
@@ -23,6 +28,7 @@ use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 use Laravel\Sanctum\Sanctum;
 use Laravel\Sanctum\SanctumServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
+use PragmaRX\Google2FA\Google2FA;
 use ReflectionClass;
 
 /**
@@ -123,6 +129,62 @@ abstract class TestCase extends Orchestra
         $this->loadMigrationsFrom(self::packagePath(AuthenticationServiceProvider::class, 2).'/database/migrations');
         $this->loadMigrationsFrom(self::packagePath(Sanctum::class, 2).'/database/migrations');
         $this->loadMigrationsFrom(self::packagePath(Nova::class, 2).'/database/migrations');
+    }
+
+    /**
+     * Get the URL of a Nova route without a name, on Nova's domain.
+     */
+    protected function novaUrl(string $path): string
+    {
+        return Str::beforeLast(route('nova.pages.login'), '/login').$path;
+    }
+
+    /**
+     * Get the URL of a Nova API route, on Nova's domain.
+     */
+    protected function novaApiUrl(string $path): string
+    {
+        return Str::beforeLast(route('nova.pages.login'), Nova::path().'/login').'/nova-api'.$path;
+    }
+
+    /**
+     * Trust the test's cookie session for the user, as passing the two-factor
+     * challenge in it does. The testing session store keeps it for the next
+     * requests.
+     */
+    protected function trustTwoFactorSession(User $user): void
+    {
+        $request = Request::create('/');
+        $request->setLaravelSession($this->app->make('session.store'));
+        $contexts = $this->app->make(Contexts::class);
+
+        // The flag is kept per context, and Nova's routes run in Nova's.
+        $contexts->use('nova');
+        $this->app->make(DeviceTrust::class)->trustSession($request, $user);
+        $contexts->use(null);
+    }
+
+    /**
+     * Forget the users the guards resolved, as the next request in a fresh
+     * process would.
+     */
+    protected function forgetAuthenticatedUsers(): void
+    {
+        $this->app['auth']->forgetGuards();
+    }
+
+    /**
+     * Get a valid code from the user's authenticator app. Fortify accepts each
+     * code once, so a second code in a test takes the next period's.
+     */
+    protected function twoFactorCode(User $user, int $periodsAhead = 0): string
+    {
+        $google2fa = new Google2FA;
+
+        return $google2fa->oathTotp(
+            Fortify::currentEncrypter()->decrypt((string) $user->two_factor_secret),
+            $google2fa->getTimestamp() + $periodsAhead,
+        );
     }
 
     /**

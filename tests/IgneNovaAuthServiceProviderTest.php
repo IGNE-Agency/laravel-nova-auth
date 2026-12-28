@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
+use Igne\NovaAuth\Context\ContextServiceProvider;
 use Igne\NovaAuth\PackageServiceProvider;
 use Igne\NovaAuth\Tests\Fixtures\User;
+use Igne\NovaAuth\TwoFactor\TwoFactorServiceProvider;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 
@@ -11,10 +13,15 @@ it('registers the package\'s providers', function (string $provider): void {
     expect(app()->getProvider($provider))->toBeInstanceOf($provider);
 })->with([
     PackageServiceProvider::class,
+    ContextServiceProvider::class,
+    TwoFactorServiceProvider::class,
 ]);
 
 it('merges the package config', function (): void {
-    expect(config('igne-nova-auth'))->toBeArray();
+    expect(config('igne-nova-auth'))->toBe([
+        'context' => ['features' => [], 'mail_links' => []],
+        'two_factor' => ['hide_chrome_during_setup' => true],
+    ]);
 });
 
 it('publishes its config and translations under their own tags', function (): void {

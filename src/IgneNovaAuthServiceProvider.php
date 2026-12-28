@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Igne\NovaAuth;
 
+use Igne\NovaAuth\Context\ContextServiceProvider;
+use Igne\NovaAuth\TwoFactor\TwoFactorServiceProvider;
 use Illuminate\Support\ServiceProvider;
 
 /**
@@ -15,12 +17,15 @@ use Illuminate\Support\ServiceProvider;
 final class IgneNovaAuthServiceProvider extends ServiceProvider
 {
     /**
-     * In this order: the package's config is merged before the features read it.
+     * In this order: the package's config is merged before the features read
+     * it, and the Nova context exists before the two-factor handoff uses it.
      *
      * @var list<class-string<ServiceProvider>>
      */
     private const array PROVIDERS = [
         PackageServiceProvider::class,
+        ContextServiceProvider::class,
+        TwoFactorServiceProvider::class,
     ];
 
     public function register(): void
