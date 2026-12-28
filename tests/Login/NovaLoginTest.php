@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Igne\Auth\EmailTokens\Models\EmailToken;
+use Igne\Auth\Suspension\Models\AccountSuspension;
 use Igne\NovaAuth\Tests\Fixtures\User;
 
 it('logs a user into Nova with email and password through the package credential check', function (): void {
@@ -50,5 +51,15 @@ it('logs a user out of Nova through the package logout response', function (): v
     $response = $this->post(route('nova.logout'));
 
     $response->assertRedirect();
+    $this->assertGuest('web');
+});
+
+it('refuses a suspended account on Nova\'s login form with an error on the email field', function (): void {
+    $user = User::factory()->create();
+    AccountSuspension::factory()->for($user, 'authenticatable')->create();
+
+    $response = $this->from(route('nova.pages.login'))->post(route('nova.login'), ['email' => $user->email, 'password' => 'password']);
+
+    $response->assertRedirect(route('nova.pages.login'))->assertSessionHasErrors(['email' => 'This account is suspended.']);
     $this->assertGuest('web');
 });

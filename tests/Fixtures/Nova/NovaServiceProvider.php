@@ -11,7 +11,8 @@ use Laravel\Nova\NovaApplicationServiceProvider;
 /**
  * The Nova setup of an app that runs the package: Nova's own login, challenge
  * and User Security screens with Fortify's two-factor feature, and a user
- * resource. The tests define the "viewNova" gate.
+ * resource with the package's account actions. The tests define the
+ * "viewNova" gate.
  */
 final class NovaServiceProvider extends NovaApplicationServiceProvider
 {
