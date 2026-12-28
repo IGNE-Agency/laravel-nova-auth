@@ -1,0 +1,206 @@
+<?php
+
+declare(strict_types=1);
+
+use Igne\Auth\TwoFactor\TwoFactorCodeLock;
+use Igne\NovaAuth\Tests\Fixtures\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Str;
+use Laravel\Fortify\Contracts\TwoFactorConfirmedResponse;
+use Laravel\Fortify\Contracts\TwoFactorDisabledResponse;
+use Laravel\Nova\Nova;
+use Symfony\Component\HttpFoundation\Response;
+
+beforeEach(function (): void {
+    config(['authentication.contexts.default.features.two_factor.required' => true]);
+    $this->admin = User::factory()->create();
+    Gate::define('viewNova', fn (User $user): bool => $user->is($this->admin));
+});
+
+it('walks an admin through setting up two-factor authentication, the challenge at login and again when trust lapses', function (): void {
+    $credentials = ['email' => $this->admin->email, 'password' => 'password'];
+    $usersPage = route('nova.pages.index', ['resource' => 'users']);
+
+    // Without two-factor authentication, Nova sends the admin to User Security.
+    $this->postJson(route('nova.login'), $credentials)->assertOk();
+    $this->get($usersPage)->assertRedirect(route('nova.pages.user-security'));
+    $this->get(route('nova.pages.user-security'))->assertOk();
+
+    // The admin sets it up there, after confirming their password.
+    $this->postJson($this->novaUrl('/user-security/two-factor-authentication'))->assertStatus(423);
+    $this->postJson(route('nova.password.confirm'), ['password' => 'password'])->assertSuccessful();
+    $this->postJson($this->novaUrl('/user-security/two-factor-authentication'))->assertOk();
+    $this->getJson($this->novaUrl('/user-security/two-factor-qr-code'))->assertOk()->assertJsonStructure(['svg', 'url']);
+    // Confirming it reloads User Security, so Nova renders the page without the setup.
+    $this->postJson($this->novaUrl('/user-security/confirmed-two-factor-authentication'), ['code' => $this->twoFactorCode($this->admin->fresh())])
+        ->assertUnauthorized()
+        ->assertExactJson(['redirect' => route('nova.pages.user-security')]);
+    $this->get($usersPage)->assertOk();
+
+    // After logging out, the login asks for the challenge.
+    $this->postJson(route('nova.logout'))->assertSuccessful();
+    $this->postJson(route('nova.login'), $credentials)->assertOk()->assertExactJson(['two_factor' => true]);
+    $this->assertGuest('web');
+    $this->get(route('nova.two-factor.login'))->assertOk();
+    $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => $this->twoFactorCode($this->admin->fresh(), periodsAhead: 1)])->assertOk();
+    $this->get($usersPage)->assertOk();
+
+    // When the trust lapses, the next visit restarts the login at the challenge.
+    $this->travel(366)->days();
+    $lapsed = $this->withHeader('X-Inertia', 'true')->get($usersPage);
+    $this->flushHeaders();
+    $lapsed->assertStatus(409)->assertHeader('X-Inertia-Location', route('nova.two-factor.login'));
+    $this->assertGuest('web');
+    $this->get(route('nova.two-factor.login'))->assertOk();
+    $rechallenge = $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+    $rechallenge->assertOk();
+    expect(Str::lower($rechallenge->json('redirect')))->toBe(Str::lower($usersPage));
+    $this->get($usersPage)->assertOk();
+});
+
+it('sends an admin who must set up two-factor authentication to User Security', function (array $headers, int $status): void {
+    $this->actingAs($this->admin);
+
+    $response = $this->withHeaders($headers)->get(route('nova.pages.index', ['resource' => 'users']));
+
+    $response->assertStatus($status);
+    expect($response->headers->get('X-Inertia-Location') ?? $response->headers->get('Location') ?? $response->json('redirect'))
+        ->toBe(route('nova.pages.user-security'));
+})->with([
+    'a page load' => [[], 302],
+    'an Inertia visit' => [['X-Inertia' => 'true'], 409],
+    'a call of Nova\'s HTTP client' => [['Accept' => 'application/json', 'X-Requested-With' => 'XMLHttpRequest'], 401],
+]);
+
+it('answers a Nova API call of an admin who must set up two-factor authentication with 401 and User Security, not data', function (): void {
+    User::factory()->create();
+    $this->actingAs($this->admin);
+
+    $response = $this->getJson($this->novaApiUrl('/users'));
+
+    $response->assertUnauthorized()->assertExactJson(['redirect' => route('nova.pages.user-security')]);
+});
+
+it('answers a Nova API call on an untrusted session with 401 and the challenge', function (): void {
+    $admin = User::factory()->withTwoFactorAuthentication()->create();
+    Gate::define('viewNova', fn (User $user): bool => $user->is($admin));
+    $this->actingAs($admin);
+
+    $response = $this->getJson($this->novaApiUrl('/users'));
+
+    $response->assertUnauthorized()->assertExactJson(['redirect' => route('nova.two-factor.login')]);
+    $this->assertGuest('web');
+    $this->get(route('nova.two-factor.login'))->assertOk();
+});
+
+describe('the two-factor panel of User Security', function (): void {
+    beforeEach(function (): void {
+        $this->admin->forceFill(User::factory()->withTwoFactorAuthentication()->make()->only(['two_factor_secret', 'two_factor_recovery_codes']))->save();
+        $this->actingAs($this->admin);
+        $this->postJson(route('nova.password.confirm'), ['password' => 'password'])->assertSuccessful();
+    });
+
+    it('reloads User Security after confirming two-factor authentication for a user who requires it', function (): void {
+        $response = $this->postJson($this->novaUrl('/user-security/confirmed-two-factor-authentication'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+
+        $response->assertUnauthorized()->assertExactJson(['redirect' => route('nova.pages.user-security')]);
+        expect($this->admin->fresh()->hasEnabledTwoFactorAuthentication())->toBeTrue();
+    });
+
+    it('reloads User Security after disabling two-factor authentication for a user who requires it', function (): void {
+        $this->admin->forceFill(['two_factor_confirmed_at' => now()])->save();
+        $this->trustTwoFactorSession($this->admin);
+
+        $response = $this->deleteJson($this->novaUrl('/user-security/two-factor-authentication'));
+
+        $response->assertUnauthorized()->assertExactJson(['redirect' => route('nova.pages.user-security')]);
+        expect($this->admin->fresh()->hasEnabledTwoFactorAuthentication())->toBeFalse();
+    });
+
+    it('keeps Fortify\'s response for a user who does not require two-factor authentication', function (): void {
+        config(['authentication.contexts.default.features.two_factor.required' => false]);
+
+        $response = $this->postJson($this->novaUrl('/user-security/confirmed-two-factor-authentication'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+
+        $response->assertOk();
+    });
+
+    it('keeps the app\'s own response outside Nova', function (string $contract): void {
+        app()->singleton($contract, fn (): object => new class implements TwoFactorConfirmedResponse, TwoFactorDisabledResponse
+        {
+            public function toResponse($request): Response
+            {
+                return response()->json(['source' => 'app']);
+            }
+        });
+        $request = Request::create('/api/user/confirmed-two-factor-authentication', 'POST', server: ['HTTP_ACCEPT' => 'application/json']);
+        $request->setUserResolver(fn (): User => $this->admin);
+
+        $response = app($contract)->toResponse($request);
+
+        expect($response->getStatusCode())->toBe(Response::HTTP_OK)
+            ->and(json_decode((string) $response->getContent(), true))->toBe(['source' => 'app']);
+    })->with([
+        'confirming' => [TwoFactorConfirmedResponse::class],
+        'disabling' => [TwoFactorDisabledResponse::class],
+    ]);
+});
+
+it('keeps the screens and assets an admin needs before two-factor authentication reachable', function (): void {
+    $scriptPath = storage_path('framework/testing-two-factor.js');
+    $stylePath = storage_path('framework/testing-two-factor.css');
+    File::put($scriptPath, 'window.twoFactorTest = true;');
+    File::put($stylePath, 'body {}');
+    Nova::script('testing-two-factor', $scriptPath);
+    Nova::style('testing-two-factor', $stylePath);
+    $this->actingAs($this->admin);
+
+    $userSecurity = $this->get(route('nova.pages.user-security'));
+    $passwordStatus = $this->getJson(route('nova.password.confirmation'));
+    $notifications = $this->getJson($this->novaApiUrl('/nova-notifications'));
+    $script = $this->get($this->novaApiUrl('/scripts/testing-two-factor'));
+    $style = $this->get($this->novaApiUrl('/styles/testing-two-factor'));
+    File::delete([$scriptPath, $stylePath]);
+
+    $userSecurity->assertOk();
+    $passwordStatus->assertOk();
+    $notifications->assertOk();
+    $script->assertOk();
+    $style->assertOk();
+});
+
+it('registers a password.confirm route that leads to Nova\'s password confirmation when the app has none', function (): void {
+    $response = $this->get(route('password.confirm'));
+
+    $response->assertRedirect(Nova::url('/user-security/confirm-password'));
+});
+
+it('locks Nova\'s two-factor challenge after wrong codes in a row', function (): void {
+    config(['authentication.lockout.max_failures' => 2]);
+    $this->admin->forceFill(User::factory()->withTwoFactorAuthentication()->raw())->save();
+    $this->postJson(route('nova.login'), ['email' => $this->admin->email, 'password' => 'password'])->assertOk()->assertExactJson(['two_factor' => true]);
+
+    $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => '000000'])->assertUnprocessable();
+    $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => '000000'])->assertUnprocessable();
+    $locked = $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+
+    $locked->assertTooManyRequests()->assertHeader('Retry-After');
+    $this->assertGuest('web');
+});
+
+it('checks one code of an admin at a time on Nova\'s two-factor challenge', function (): void {
+    $this->admin->forceFill(User::factory()->withTwoFactorAuthentication()->raw())->save();
+    $this->postJson(route('nova.login'), ['email' => $this->admin->email, 'password' => 'password'])->assertOk()->assertExactJson(['two_factor' => true]);
+    $otherRequest = Cache::lock(TwoFactorCodeLock::key($this->admin), 10);
+    $otherRequest->get();
+
+    $whileLocked = $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+    $otherRequest->release();
+    $afterwards = $this->postJson($this->novaUrl('/user-security/two-factor-challenge'), ['code' => $this->twoFactorCode($this->admin->fresh())]);
+
+    $whileLocked->assertTooManyRequests()->assertHeader('Retry-After');
+    $afterwards->assertOk();
+});
