@@ -13,6 +13,7 @@ laravel-auth enforces two-factor authentication on every route of the app, check
 | Nova's login and two-factor challenge on laravel-auth's credential check, lockout and suspension check | On | Always on; see [Two-factor authentication](docs/two-factor.md). |
 | Nova as a laravel-auth context, with Nova's guard, password broker and features | On | Always on; `context` changes its features and mail links; see [Nova context](docs/context.md). |
 | Only User Security while a user still has to set up two-factor authentication | On | `two_factor.hide_chrome_during_setup`; see [Two-factor authentication](docs/two-factor.md#user-security-only-during-the-setup). |
+| Account actions: reset two-factor authentication, suspend, lift a suspension, log out everywhere | Off | Add them to the user resource and define laravel-auth's gates; see [Account actions](docs/actions.md). |
 
 ## Requirements
 
@@ -40,4 +41,5 @@ Then set up Nova's Fortify features and the challenge limiter as [Two-factor aut
 
 - [Two-factor authentication](docs/two-factor.md)
 - [Nova context](docs/context.md)
+- [Account actions](docs/actions.md)
 - [Development](docs/development.md)
